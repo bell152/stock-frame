@@ -1,0 +1,4 @@
+AMD
+INTL
+GOOGL
+AMZN

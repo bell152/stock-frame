@@ -1,0 +1,499 @@
+use clap::{Parser, Subcommand, ValueEnum};
+use polars::prelude::*;
+use std::error::Error;
+use std::sync::Arc;
+use std::time::Duration;
+use time::{macros::format_description, Date, OffsetDateTime};
+use tokio::sync::Semaphore;
+use yahoo_finance_api as yahoo;
+
+#[derive(Parser)]
+#[command(name = "stock-frame")]
+#[command(version = "0.1.0")]
+#[command(about = "A stock data retrieval tool with concurrency and rate limiting", long_about = None)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Fetch stock data
+    Fetch {
+        /// Stock symbols (e.g., AAPL MSFT NVDA)
+        #[arg(short, long, value_delimiter = ',', num_args = 1..)]
+        symbols: Vec<String>,
+
+        /// Data interval to fetch
+        #[arg(short, long, value_enum, default_value_t = IntervalType::Daily)]
+        interval: IntervalType,
+
+        /// Start date (YYYY-MM-DD)
+        #[arg(long)]
+        start: Option<String>,
+
+        /// End date (YYYY-MM-DD). Defaults to now.
+        #[arg(long)]
+        end: Option<String>,
+
+        /// file path containing stock symbols (one per line)
+        #[arg(short, long)]
+        file: Option<String>,
+    },
+    /// Calculate technical indicators (Bollinger Bands & MACD)
+    IndicatorMacd {
+        /// Calculate for specific symbols only (optional)
+        #[arg(short, long, value_delimiter = ',', num_args = 1..)]
+        symbols: Option<Vec<String>>,
+    },
+
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Debug)]
+enum IntervalType {
+    Daily,
+    Minutes,
+    All,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let cli = Cli::parse();
+
+    match &cli.command {
+        Commands::Fetch {
+            symbols,
+            interval,
+            start,
+            end,
+            file,
+        } => {
+            // Parse dates
+            let start_date = parse_date_option(start.as_deref())?;
+            let end_date = parse_date_option(end.as_deref())?.unwrap_or_else(OffsetDateTime::now_utc);
+
+            // Combine symbols from args and file
+            let mut all_symbols = symbols.clone();
+            
+            if let Some(file_path) = file {
+                // Try to read as our specific CSV format first
+                let csv_symbols = extract_symbols_from_csv(&file_path);
+                
+                match csv_symbols {
+                    Ok(extracted) => {
+                        println!("Detected structured CSV. Extracted {} symbols based on filters.", extracted.len());
+                        all_symbols.extend(extracted);
+                    }
+                    Err(_) => {
+                        // Fallback to simple line-based reading
+                         let file_content = std::fs::read_to_string(file_path).map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
+                        for line in file_content.lines() {
+                            let s = line.trim();
+                            if !s.is_empty() {
+                                all_symbols.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            
+            // Deduplicate
+            all_symbols.sort();
+            all_symbols.dedup();
+
+            if all_symbols.is_empty() {
+                println!("No symbols provided. Use --symbols or --file.");
+                return Ok(());
+            }
+
+            println!("Processing {} unique symbols...", all_symbols.len());
+
+            // Semaphore for concurrency limit (10 threads)
+            let semaphore = Arc::new(Semaphore::new(10));
+            
+            let mut handles = vec![];
+
+            for symbol in all_symbols {
+                let symbol = symbol.clone();
+                let interval = *interval;
+                let sem = semaphore.clone();
+                let start = start_date;
+                let end = end_date;
+
+                let handle = tokio::spawn(async move {
+                    // Acquire permit
+                    let _permit = sem.acquire().await.unwrap();
+                    
+                    println!("[{}] Processing...", symbol);
+
+                    let result = process_symbol(&symbol, interval, start, end).await;
+
+                    // Rate limiting: Sleep 1s after request to be nice to API
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    
+                    if let Err(e) = result {
+                        eprintln!("[{}] Error: {}", symbol, e);
+                    } else {
+                        println!("[{}] Done.", symbol);
+                    }
+                });
+                handles.push(handle);
+            }
+
+            // Wait for all tasks
+            for handle in handles {
+                let _ = handle.await;
+            }
+        }
+        Commands::IndicatorMacd { symbols } => {
+            process_indicator_macd(symbols.clone()).await?;
+        }
+    }
+
+    Ok(())
+}
+
+fn extract_symbols_from_csv(file_path: &str) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+    let df = CsvReadOptions::default()
+        .with_has_header(true)
+        .try_into_reader_with_file_path(Some(file_path.into()))?
+        .finish()?;
+
+    // Check if required columns exist to identify this as the target CSV type
+    let has_columns = df.column("Market Category").is_ok()
+        && df.column("ETF").is_ok()
+        && df.column("NextShares").is_ok()
+        && df.column("Test Issue").is_ok()
+        && df.column("Symbol").is_ok();
+
+    if !has_columns {
+        return Err("Not the expected CSV format".into());
+    }
+
+    // Filter conditions:
+    // Market Category IN ('Q', 'G', 'S')
+    // AND ETF = 'N'
+    // AND NextShares = 'N'
+    // AND Test Issue = 'N'
+    
+    // Manual filter to avoid IsIn trait issues
+    let category = df.column("Market Category")?.str()?;
+    let etf = df.column("ETF")?.str()?;
+    let next_shares = df.column("NextShares")?.str()?;
+    let test_issue = df.column("Test Issue")?.str()?;
+    let symbols_col = df.column("Symbol")?.str()?;
+
+    let mut symbols = Vec::new();
+
+    for i in 0..category.len() {
+        let cat = category.get(i);
+        let e = etf.get(i);
+        let ns = next_shares.get(i);
+        let ti = test_issue.get(i);
+        
+        let valid_cat = match cat {
+            Some("Q") | Some("G") | Some("S") => true,
+            _ => false,
+        };
+
+        if valid_cat 
+            && e == Some("N") 
+            && ns == Some("N") 
+            && ti == Some("N") 
+        {
+            if let Some(sym) = symbols_col.get(i) {
+                symbols.push(sym.to_string());
+            }
+        }
+    }
+    
+    Ok(symbols)
+}
+// Delete the old implementation functions that are now unused if any
+
+fn parse_date_option(date_str: Option<&str>) -> Result<Option<OffsetDateTime>, Box<dyn Error + Send + Sync>> {
+    match date_str {
+        Some(s) => {
+            let format = format_description!("[year]-[month]-[day]");
+            let date = Date::parse(s, &format)?;
+            let dt = date.with_hms(0, 0, 0)?.assume_utc();
+            Ok(Some(dt))
+        }
+        None => Ok(None),
+    }
+}
+
+async fn process_symbol(
+    symbol: &str,
+    interval: IntervalType,
+    start_opt: Option<OffsetDateTime>,
+    end: OffsetDateTime,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let provider = yahoo::YahooConnector::new()?;
+
+    // Determine suffix and api_interval
+    let (api_interval, suffix) = match interval {
+        IntervalType::Daily => ("1d", "_daily"),
+        IntervalType::Minutes => ("1m", "_minutes"),
+        IntervalType::All => return Err("Interval 'All' not supported for single process call".into()),
+    };
+
+    let file_path = format!("history/{}{}.csv", symbol.to_uppercase(), suffix);
+    let path = std::path::Path::new(&file_path);
+    
+    let mut start = start_opt;
+    let mut should_append = false;
+
+    // Check if file exists to support incremental fetch
+    if path.exists() {
+        if let Ok(df) = CsvReadOptions::default()
+            .with_has_header(true)
+            .try_into_reader_with_file_path(Some(path.into()))
+            .and_then(|r| r.finish()) 
+        {
+            if let Ok(ts_col) = df.column("timestamp") {
+                if let Some(last_ts_str) = ts_col.str()?.get(ts_col.len() - 1) {
+                    // unexpected format? fallback to overwriting or default start
+                    let format = format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+                    if let Ok(last_dt) = time::PrimitiveDateTime::parse(last_ts_str, &format) { 
+                         // Successfully parsed last timestamp
+                         // We want data strictly AFTER this. Yahoo API 'start' is inclusive usually, 
+                         // so we might get duplicates if we are not careful.
+                         // But we can just use this as start and handle overlap or trust API/user.
+                         // Ideally add 1 second or similar if minute data, or 1 day if daily.
+                         
+                         let last_offset = last_dt.assume_utc();
+                         let next_start = match interval {
+                             IntervalType::Daily => last_offset + time::Duration::days(1),
+                             IntervalType::Minutes => last_offset + time::Duration::minutes(1),
+                             _ => last_offset,
+                         };
+                         
+                         if next_start < end {
+                             start = Some(next_start);
+                             should_append = true;
+                             // println!("[{}] Incremental fetch from {}", symbol, next_start);
+                         } else {
+                             println!("[{}] Data up to date.", symbol);
+                             return Ok(());
+                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Default start logic if not appending
+    if start.is_none() {
+         if interval == IntervalType::Daily {
+             // Default start for daily: 1900-01-01
+             let date = Date::from_calendar_date(1900, time::Month::January, 1).unwrap();
+             start = Some(date.with_hms(0, 0, 0).unwrap().assume_utc());
+         } else if interval == IntervalType::Minutes {
+             // Default start for minutes: 7 days ago
+             start = Some(end - time::Duration::days(6));
+         }
+    }
+    
+    let start = start.unwrap();
+
+    // Validation for Minutes: Max 7 days range
+    if interval == IntervalType::Minutes {
+        let diff = end - start;
+        if diff.whole_days() > 7 {
+            // Warn or cap? User might be doing incremental fetch of small gap, which is fine.
+            // But if they ask for 30 days gap, API will fail. 
+            // We enforce API limit here.
+             return Err(format!("Minute data range cannot exceed 7 days (Requested: {} days)", diff.whole_days()).into());
+        }
+    }
+
+    fetch_and_save(&provider, symbol, start, end, api_interval, suffix, should_append, &file_path).await?;
+
+    Ok(())
+}
+
+async fn fetch_and_save(
+    provider: &yahoo::YahooConnector,
+    symbol: &str,
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+    api_interval: &str,
+    _suffix: &str,
+    append: bool,
+    file_path: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let response = provider.get_quote_history_interval(symbol, start, end, api_interval).await;
+    
+    // Handle error gracefully (e.g. no data for this range)
+    let response = match response {
+        Ok(r) => r,
+        Err(e) => {
+            if e.to_string().contains("404") || e.to_string().contains("empty") {
+                // Determine if we should treat this as "no new data" or error
+                 println!("[{}] No new data found for range.", symbol);
+                 return Ok(());
+            }
+            return Err(e.into());
+        }
+    };
+    
+    let quotes = response.quotes()?;
+    if quotes.is_empty() {
+        println!("[{}] No quotes returned.", symbol);
+        return Ok(());
+    }
+
+    // Prepare Columns & Timestamp Formatting
+    let mut timestamps_str = vec![];
+    let mut opens = vec![];
+    let mut highs = vec![];
+    let mut lows = vec![];
+    let mut closes = vec![];
+    let mut volumes = vec![];
+    let mut adj_closes = vec![];
+
+    let format = format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+
+    for q in quotes {
+        let ts_val = q.timestamp as i64;
+        let dt = OffsetDateTime::from_unix_timestamp(ts_val)?;
+        let dt_str = dt.format(&format)?;
+
+        timestamps_str.push(dt_str);
+        opens.push(q.open);
+        highs.push(q.high);
+        lows.push(q.low);
+        closes.push(q.close);
+        volumes.push(q.volume as f64);
+        adj_closes.push(q.adjclose);
+    }
+
+    let mut df = df!(
+        "timestamp" => timestamps_str,
+        "open" => opens,
+        "high" => highs,
+        "low" => lows,
+        "close" => closes,
+        "volume" => volumes,
+        "adj_close" => adj_closes
+    )?;
+
+    // Write to file
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .append(append)
+        .truncate(!append) // If not appending, overwrite (truncate)
+        .open(file_path)?;
+
+    CsvWriter::new(&mut file)
+        .include_header(!append) // No header if appending
+        .finish(&mut df)?;
+
+    Ok(())
+}
+
+async fn process_indicator_macd(
+    symbols: Option<Vec<String>>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut files = vec![];
+    let history_dir = std::path::Path::new("history");
+    
+    if !history_dir.exists() {
+        return Err("History directory not found within current directory.".into());
+    }
+
+    std::fs::create_dir_all("indicator")?;
+
+    for entry in std::fs::read_dir(history_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        
+        if path.extension().and_then(|s| s.to_str()) == Some("csv") {
+            let file_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            
+            if let Some(ref target_symbols) = symbols {
+                let matches = target_symbols.iter().any(|sym| {
+                    file_name.starts_with(&sym.to_uppercase()) 
+                });
+                if !matches {
+                    continue;
+                }
+            }
+            files.push(path);
+        }
+    }
+
+    println!("Detected {} files for indicator calculation...", files.len());
+
+    let semaphore = Arc::new(Semaphore::new(10));
+    let mut handles = vec![];
+
+    for file_path in files {
+        let sem = semaphore.clone();
+        
+        let handle = tokio::spawn(async move {
+            let _permit = sem.acquire().await.unwrap();
+            
+            let file_name = file_path.file_name().unwrap().to_string_lossy().to_string();
+            println!("Calculating indicators for {}...", file_name);
+
+            if let Err(e) = calculate_indicators(&file_path, &file_name) {
+                eprintln!("Error processing {}: {}", file_name, e);
+            } else {
+                println!("Completed {}.", file_name);
+            }
+        });
+        handles.push(handle);
+    }
+
+    for handle in handles {
+        let _ = handle.await;
+    }
+
+    Ok(())
+}
+
+fn calculate_indicators(input_path: &std::path::Path, file_name: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let df = CsvReadOptions::default()
+        .with_has_header(true)
+        .try_into_reader_with_file_path(Some(input_path.into()))?
+        .finish()?;
+
+    let lazy_df = df.lazy();
+
+    // Bollinger Bands
+    // Middle Band = 20-period SMA on adj_close
+    // Upper Band = SMA + 2 * std
+    // Lower Band = SMA - 2 * std
+
+    let result_df = lazy_df
+        .with_columns([
+            col("adj_close").rolling_mean(RollingOptionsFixedWindow {
+                window_size: 20,
+                min_periods: 20,
+                weights: None,
+                center: false,
+                fn_params: None,
+            }).alias("middle_band"),
+            col("adj_close").rolling_std(RollingOptionsFixedWindow {
+                window_size: 20,
+                min_periods: 20,
+                weights: None,
+                center: false,
+                fn_params: None,
+            }).alias("std_dev"),
+        ])
+        .with_columns([
+            (col("middle_band") + lit(2) * col("std_dev")).alias("upper_band"),
+            (col("middle_band") - lit(2) * col("std_dev")).alias("lower_band"),
+        ])
+        .collect()?;
+
+    let output_path = format!("indicator/{}", file_name);
+    let mut file = std::fs::File::create(output_path)?;
+    CsvWriter::new(&mut file).finish(&mut result_df.clone())?;
+
+    Ok(())
+}
