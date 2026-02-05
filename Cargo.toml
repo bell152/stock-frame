@@ -9,3 +9,10 @@ polars = { version = "0.44.0", features = ["lazy", "csv", "temporal", "is_in", "
 time = { version = "0.3.46", features = ["macros", "formatting", "parsing"] }
 tokio = { version = "1.43.0", features = ["full"] }
 yahoo_finance_api = "4.0.0"
+
+[profile.release]
+opt-level = 3        # 最高级别优化
+lto = "fat"          # 链接时优化，提升运行性能
+codegen-units = 1    # 减少并行代码生成以获得更好优化
+panic = "abort"      # 避免展开，减小体积并提升性能（CLI 程序推荐）
+incremental = false  # 关闭增量编译，发布构建时获得更好优化

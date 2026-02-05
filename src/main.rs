@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use polars::prelude::*;
 use std::error::Error;
+use std::io::{ErrorKind, Write};
 use std::sync::Arc;
 use std::time::Duration;
 use time::{macros::format_description, Date, OffsetDateTime};
@@ -39,12 +40,34 @@ enum Commands {
         /// file path containing stock symbols (one per line)
         #[arg(short, long)]
         file: Option<String>,
+        
+        /// Maximum number of concurrent fetch tasks
+        #[arg(long, default_value_t = 10)]
+        concurrency: usize,
+    },
+    /// Retry failed stock data fetches from retry.log
+    Retry {
+        /// Data interval to fetch
+        #[arg(short, long, value_enum, default_value_t = IntervalType::Daily)]
+        interval: IntervalType,
+
+        /// Start date (YYYY-MM-DD)
+        #[arg(long)]
+        start: Option<String>,
+
+        /// End date (YYYY-MM-DD). Defaults to now.
+        #[arg(long)]
+        end: Option<String>,
     },
     /// Calculate technical indicators (Bollinger Bands & MACD)
     IndicatorMacd {
         /// Calculate for specific symbols only (optional)
         #[arg(short, long, value_delimiter = ',', num_args = 1..)]
         symbols: Option<Vec<String>>,
+
+        /// Data interval to use when reading history (daily or minutes)
+        #[arg(short, long, value_enum, default_value_t = IntervalType::Daily)]
+        interval: IntervalType,
     },
 
 }
@@ -67,6 +90,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             start,
             end,
             file,
+            concurrency,
         } => {
             // Parse dates
             let start_date = parse_date_option(start.as_deref())?;
@@ -106,10 +130,14 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 return Ok(());
             }
 
-            println!("Processing {} unique symbols...", all_symbols.len());
+            println!(
+                "Processing {} unique symbols with concurrency {}...",
+                all_symbols.len(),
+                concurrency
+            );
 
-            // Semaphore for concurrency limit (10 threads)
-            let semaphore = Arc::new(Semaphore::new(10));
+            // Semaphore for concurrency limit (configurable via --concurrency)
+            let semaphore = Arc::new(Semaphore::new(*concurrency));
             
             let mut handles = vec![];
 
@@ -133,6 +161,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                     
                     if let Err(e) = result {
                         eprintln!("[{}] Error: {}", symbol, e);
+                        append_retry_symbol(&symbol);
                     } else {
                         println!("[{}] Done.", symbol);
                     }
@@ -145,8 +174,49 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 let _ = handle.await;
             }
         }
-        Commands::IndicatorMacd { symbols } => {
-            process_indicator_macd(symbols.clone()).await?;
+        Commands::Retry {
+            interval,
+            start,
+            end,
+        } => {
+            // Parse dates
+            let start_date = parse_date_option(start.as_deref())?;
+            let end_date = parse_date_option(end.as_deref())?.unwrap_or_else(OffsetDateTime::now_utc);
+
+            let mut symbols = read_retry_symbols("retry.log")?;
+
+            if symbols.is_empty() {
+                println!("No symbols found in retry.log. Nothing to retry.");
+                return Ok(());
+            }
+
+            // Deduplicate
+            symbols.sort();
+            symbols.dedup();
+
+            println!("Retrying {} symbols from retry.log...", symbols.len());
+
+            let mut failed_again: Vec<String> = Vec::new();
+
+            for symbol in symbols.iter() {
+                println!("[{}] Retrying...", symbol);
+
+                let result = process_symbol(symbol, *interval, start_date, end_date).await;
+
+                tokio::time::sleep(Duration::from_secs(1)).await;
+
+                if let Err(e) = result {
+                    eprintln!("[{}] Error on retry: {}", symbol, e);
+                    failed_again.push(symbol.clone());
+                } else {
+                    println!("[{}] Done on retry.", symbol);
+                }
+            }
+
+            write_retry_symbols("retry.log", &failed_again)?;
+        }
+        Commands::IndicatorMacd { symbols, interval } => {
+            process_indicator_macd(symbols.clone(), *interval).await?;
         }
     }
 
@@ -223,6 +293,58 @@ fn parse_date_option(date_str: Option<&str>) -> Result<Option<OffsetDateTime>, B
     }
 }
 
+/// Append a failed symbol to retry.log (one symbol per line).
+fn append_retry_symbol(symbol: &str) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("retry.log")
+    {
+        if let Err(e) = writeln!(file, "{}", symbol) {
+            eprintln!("Failed to write to retry.log for {}: {}", symbol, e);
+        }
+    } else {
+        eprintln!("Failed to open retry.log for appending.");
+    }
+}
+
+/// Read symbols from retry.log, ignoring empty lines.
+fn read_retry_symbols(path: &str) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) => {
+            if e.kind() == ErrorKind::NotFound {
+                return Ok(Vec::new());
+            }
+            return Err(Box::new(e));
+        }
+    };
+
+    let mut symbols = Vec::new();
+    for line in content.lines() {
+        let s = line.trim();
+        if !s.is_empty() {
+            symbols.push(s.to_string());
+        }
+    }
+    Ok(symbols)
+}
+
+/// Overwrite retry.log with the remaining failed symbols.
+fn write_retry_symbols(path: &str, symbols: &[String]) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if symbols.is_empty() {
+        // If no symbols remain, remove the file (if it exists)
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+
+    let mut file = std::fs::File::create(path)?;
+    for sym in symbols {
+        writeln!(file, "{}", sym)?;
+    }
+    Ok(())
+}
+
 async fn process_symbol(
     symbol: &str,
     interval: IntervalType,
@@ -231,14 +353,18 @@ async fn process_symbol(
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let provider = yahoo::YahooConnector::new()?;
 
-    // Determine suffix and api_interval
-    let (api_interval, suffix) = match interval {
-        IntervalType::Daily => ("1d", "_daily"),
-        IntervalType::Minutes => ("1m", "_minutes"),
+    // Determine subdirectory, suffix and api_interval
+    let (api_interval, subdir, suffix) = match interval {
+        IntervalType::Daily => ("1d", "daily", "_daily"),
+        IntervalType::Minutes => ("1m", "minutes", "_minutes"),
         IntervalType::All => return Err("Interval 'All' not supported for single process call".into()),
     };
 
-    let file_path = format!("history/{}{}.csv", symbol.to_uppercase(), suffix);
+    // Ensure output directory exists for the specific interval
+    let history_subdir = format!("history/{}", subdir);
+    std::fs::create_dir_all(&history_subdir)?;
+
+    let file_path = format!("{}/{}{}.csv", history_subdir, symbol.to_uppercase(), suffix);
     let path = std::path::Path::new(&file_path);
     
     let mut start = start_opt;
@@ -286,16 +412,25 @@ async fn process_symbol(
     // Default start logic if not appending
     if start.is_none() {
          if interval == IntervalType::Daily {
-             // Default start for daily: 1900-01-01
-             let date = Date::from_calendar_date(1900, time::Month::January, 1).unwrap();
-             start = Some(date.with_hms(0, 0, 0).unwrap().assume_utc());
+             // Default start for daily: at most 100 years back to satisfy Yahoo API limits
+             let max_span_days: i64 = 365 * 100;
+             start = Some(end - time::Duration::days(max_span_days));
          } else if interval == IntervalType::Minutes {
              // Default start for minutes: 7 days ago
              start = Some(end - time::Duration::days(6));
          }
     }
     
-    let start = start.unwrap();
+    let mut start = start.unwrap();
+
+    // Clamp daily range to maximum 100 years (Yahoo API constraint)
+    if interval == IntervalType::Daily {
+        let max_span_days: i64 = 365 * 100;
+        let oldest_allowed = end - time::Duration::days(max_span_days);
+        if start < oldest_allowed {
+            start = oldest_allowed;
+        }
+    }
 
     // Validation for Minutes: Max 7 days range
     if interval == IntervalType::Minutes {
@@ -325,14 +460,18 @@ async fn fetch_and_save(
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let response = provider.get_quote_history_interval(symbol, start, end, api_interval).await;
     
-    // Handle error gracefully (e.g. no data for this range)
+    // Handle error gracefully (e.g. no data for this range or API range limits)
     let response = match response {
         Ok(r) => r,
         Err(e) => {
-            if e.to_string().contains("404") || e.to_string().contains("empty") {
-                // Determine if we should treat this as "no new data" or error
-                 println!("[{}] No new data found for range.", symbol);
-                 return Ok(());
+            let msg = e.to_string();
+            if msg.contains("404")
+                || msg.contains("empty")
+                || msg.contains("Unprocessable Entity")
+                || msg.contains("Only 100 years worth of day granularity data are allowed")
+            {
+                println!("[{}] No data for requested range: {}", symbol, msg);
+                return Ok(());
             }
             return Err(e.into());
         }
@@ -396,12 +535,22 @@ async fn fetch_and_save(
 
 async fn process_indicator_macd(
     symbols: Option<Vec<String>>,
+    interval: IntervalType,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut files = vec![];
-    let history_dir = std::path::Path::new("history");
+
+    let history_dir_str = match interval {
+        IntervalType::Daily => "history/daily",
+        IntervalType::Minutes => "history/minutes",
+        IntervalType::All => {
+            return Err("Interval 'All' not supported for indicator calculation".into());
+        }
+    };
+
+    let history_dir = std::path::Path::new(history_dir_str);
     
     if !history_dir.exists() {
-        return Err("History directory not found within current directory.".into());
+        return Err(format!("History directory '{}' not found within current directory.", history_dir_str).into());
     }
 
     std::fs::create_dir_all("indicator")?;
