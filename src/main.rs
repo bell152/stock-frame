@@ -7,6 +7,7 @@ use std::time::Duration;
 use time::{macros::format_description, Date, OffsetDateTime};
 use tokio::sync::Semaphore;
 use yahoo_finance_api as yahoo;
+use stock_frame::indicators;
 
 #[derive(Parser)]
 #[command(name = "stock-frame")]
@@ -59,8 +60,12 @@ enum Commands {
         #[arg(long)]
         end: Option<String>,
     },
-    /// Calculate technical indicators (Bollinger Bands & MACD)
-    IndicatorMacd {
+    /// Calculate technical indicators
+    Indicator {
+        /// Indicator types to calculate (e.g., macd bollinger)
+        #[arg(short, long, value_delimiter = ' ', num_args = 1..)]
+        r#type: Vec<String>,
+
         /// Calculate for specific symbols only (optional)
         #[arg(short, long, value_delimiter = ',', num_args = 1..)]
         symbols: Option<Vec<String>>,
@@ -215,8 +220,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
             write_retry_symbols("retry.log", &failed_again)?;
         }
-        Commands::IndicatorMacd { symbols, interval } => {
-            process_indicator_macd(symbols.clone(), *interval).await?;
+        Commands::Indicator { r#type, symbols, interval } => {
+            process_indicator(r#type.clone(), symbols.clone(), *interval).await?;
         }
     }
 
@@ -533,10 +538,33 @@ async fn fetch_and_save(
     Ok(())
 }
 
-async fn process_indicator_macd(
+async fn process_indicator(
+    indicator_types: Vec<String>,
     symbols: Option<Vec<String>>,
     interval: IntervalType,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // 加载 .env 配置
+    dotenv::dotenv().ok();
+    
+    // 验证指标类型
+    let mut indicator_instances = Vec::new();
+    let mut valid_types = Vec::new();
+    
+    for indicator_type in &indicator_types {
+        if let Some(indicator) = indicators::create_indicator(indicator_type) {
+            indicator_instances.push(indicator);
+            valid_types.push(indicator_type.clone());
+        } else {
+            eprintln!("Warning: Unknown indicator type '{}'. Skipping.", indicator_type);
+        }
+    }
+    
+    if indicator_instances.is_empty() {
+        return Err("No valid indicator types specified. Available: macd, bollinger".into());
+    }
+    
+    println!("Calculating indicators: {}", valid_types.join(", "));
+    
     let mut files = vec![];
 
     let history_dir_str = match interval {
@@ -581,17 +609,86 @@ async fn process_indicator_macd(
 
     for file_path in files {
         let sem = semaphore.clone();
+        let indicators_ref = indicator_types.clone();
+        let interval_str = match interval {
+            IntervalType::Daily => "daily",
+            IntervalType::Minutes => "minutes",
+            _ => "daily",
+        };
         
         let handle = tokio::spawn(async move {
             let _permit = sem.acquire().await.unwrap();
             
             let file_name = file_path.file_name().unwrap().to_string_lossy().to_string();
-            println!("Calculating indicators for {}...", file_name);
+            let file_stem = file_path.file_stem().unwrap().to_string_lossy().to_string();
+            
+            // Remove existing _daily or _minutes suffix from file_stem
+            let base_symbol = file_stem.strip_suffix("_daily")
+                .or_else(|| file_stem.strip_suffix("_minutes"))
+                .unwrap_or(&file_stem);
+            
+            println!("Processing {}...", file_name);
 
-            if let Err(e) = calculate_indicators(&file_path, &file_name) {
-                eprintln!("Error processing {}: {}", file_name, e);
-            } else {
-                println!("Completed {}.", file_name);
+            // 读取原始数据
+            let df = match CsvReadOptions::default()
+                .with_has_header(true)
+                .try_into_reader_with_file_path(Some(file_path.clone()))
+                .and_then(|r| r.finish())
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("Error reading {}: {}", file_name, e);
+                    return;
+                }
+            };
+
+            // 逐个计算指标并合并
+            let mut result_df = df.clone();
+            let mut existing_column_names: Vec<String> = result_df.get_column_names().iter().map(|s| s.to_string()).collect();
+            
+            for indicator_type in &indicators_ref {
+                if let Some(indicator) = indicators::create_indicator(indicator_type) {
+                    match indicator.calculate(&result_df) {
+                        Ok(indicator_df) => {
+                            // 获取新计算的指标列（排除原始列）
+                            let new_columns = indicator_df.get_columns().to_vec();
+                            
+                            // 只添加原始数据中没有的列（即指标列）
+                            for col in new_columns {
+                                let col_name = col.name().to_string();
+                                if !existing_column_names.contains(&col_name) {
+                                    if let Err(e) = result_df.insert_column(result_df.width(), col.clone()) {
+                                        eprintln!("Error adding column {}: {}", col.name(), e);
+                                    } else {
+                                        // 成功添加后，更新已存在列名列表
+                                        existing_column_names.push(col_name);
+                                    }
+                                }
+                            }
+                            println!("  Calculated {} for {}", indicator.name(), file_name);
+                        }
+                        Err(e) => {
+                            eprintln!("Error calculating {} for {}: {}", indicator.name(), file_name, e);
+                        }
+                    }
+                }
+            }
+
+            // 保存合并后的文件，使用interval作为后缀
+            let output_file_name = format!("{}_{}.csv", base_symbol, interval_str);
+            let output_path = format!("indicator/{}", output_file_name);
+            
+            match std::fs::File::create(&output_path) {
+                Ok(mut file) => {
+                    if let Err(e) = CsvWriter::new(&mut file).finish(&mut result_df) {
+                        eprintln!("Error saving {}: {}", output_file_name, e);
+                    } else {
+                        println!("  Saved all indicators to {}", output_file_name);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error creating file {}: {}", output_file_name, e);
+                }
             }
         });
         handles.push(handle);
@@ -600,49 +697,6 @@ async fn process_indicator_macd(
     for handle in handles {
         let _ = handle.await;
     }
-
-    Ok(())
-}
-
-fn calculate_indicators(input_path: &std::path::Path, file_name: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let df = CsvReadOptions::default()
-        .with_has_header(true)
-        .try_into_reader_with_file_path(Some(input_path.into()))?
-        .finish()?;
-
-    let lazy_df = df.lazy();
-
-    // Bollinger Bands
-    // Middle Band = 20-period SMA on adj_close
-    // Upper Band = SMA + 2 * std
-    // Lower Band = SMA - 2 * std
-
-    let result_df = lazy_df
-        .with_columns([
-            col("adj_close").rolling_mean(RollingOptionsFixedWindow {
-                window_size: 20,
-                min_periods: 20,
-                weights: None,
-                center: false,
-                fn_params: None,
-            }).alias("middle_band"),
-            col("adj_close").rolling_std(RollingOptionsFixedWindow {
-                window_size: 20,
-                min_periods: 20,
-                weights: None,
-                center: false,
-                fn_params: None,
-            }).alias("std_dev"),
-        ])
-        .with_columns([
-            (col("middle_band") + lit(2) * col("std_dev")).alias("upper_band"),
-            (col("middle_band") - lit(2) * col("std_dev")).alias("lower_band"),
-        ])
-        .collect()?;
-
-    let output_path = format!("indicator/{}", file_name);
-    let mut file = std::fs::File::create(output_path)?;
-    CsvWriter::new(&mut file).finish(&mut result_df.clone())?;
 
     Ok(())
 }
